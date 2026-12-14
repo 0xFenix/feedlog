@@ -24,6 +24,7 @@ export default defineEventHandler(async (event) => {
       expiresAt: invitation.expiresAt,
       orgName: organization.name,
       orgSlug: organization.slug,
+      orgMetadata: organization.metadata,
     })
     .from(invitation)
     .innerJoin(organization, eq(invitation.organizationId, organization.id))
@@ -44,10 +45,13 @@ export default defineEventHandler(async (event) => {
     // No transport configured — return the link so the caller can copy it.
     return { sent: false, url }
   }
+  const brandName = await emailBrandName()
+  const locale = resolveRequestLocale(event) ?? resolveMultilingual(row.orgMetadata).defaultLocale
   await sendEmail({
+    fromName: brandName,
     to: row.email,
-    subject: `You're invited to join ${row.orgName} on FeedLog`,
-    html: renderInvitationEmail({ url, orgName: row.orgName }),
+    subject: invitationSubject(row.orgName, brandName, locale),
+    html: renderInvitationEmail({ url, orgName: row.orgName, brandName, locale }),
   })
   return { sent: true }
 })

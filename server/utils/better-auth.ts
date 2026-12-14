@@ -7,10 +7,14 @@ import { uuidv7 } from 'uuidv7'
 import { db } from '../db'
 import { member, organization as orgTable, user as userTable } from '../db/schemas'
 import { ac, contributor, manager, owner } from '../../shared/auth/permissions'
+import { normalizeLocale } from '../../shared/constants/locales'
+import { resolveMultilingual } from '../../shared/utils/multilingual'
 import { DEFAULT_ORG_ID } from '../../shared/constants/default-org'
 import { GUEST_EMAIL_DOMAIN } from '../../shared/utils/guest'
 import { guestTag } from '../../shared/utils/identity'
 import { hashPassword, verifyPassword } from './password-hash'
+import { resetPasswordSubject, verificationSubject } from './email-templates'
+import { resolveLocaleFromHeaders } from './user-locale'
 import { consola } from 'consola'
 import { mcpAuthPlugins } from '../mcp/auth-plugins'
 import { mcpEnabled, type mcpConfig } from '../mcp/config'
@@ -70,11 +74,14 @@ const emailAndPassword = emailLoginEnabled
     requireEmailVerification,
     password: { hash: hashPassword, verify: verifyPassword },
     ...(hasEmailProvider && {
-      sendResetPassword: async ({ user, url }: { user: { email: string; name: string }; url: string }) => {
+      sendResetPassword: async ({ user, url }: { user: { email: string; name: string; locale?: string | null }; url: string }, request?: Request) => {
+        const brandName = await emailBrandName()
+        const locale = resolveLocaleFromHeaders(request?.headers) ?? normalizeLocale(user.locale) ?? 'en'
         await sendEmail({
+          fromName: brandName,
           to: user.email,
-          subject: 'Reset your FeedLog password',
-          html: renderResetPasswordEmail({ url, name: user.name }),
+          subject: resetPasswordSubject(brandName, locale),
+          html: renderResetPasswordEmail({ url, name: user.name, brandName, locale }),
         })
       },
     }),
@@ -86,11 +93,14 @@ const emailVerification = hasEmailProvider
     sendOnSignUp: true,
     autoSignInAfterVerification: true,
     expiresIn: 3600,
-    sendVerificationEmail: async ({ user, url }: { user: { email: string; name: string }; url: string }) => {
+    sendVerificationEmail: async ({ user, url }: { user: { email: string; name: string; locale?: string | null }; url: string }, request?: Request) => {
+      const brandName = await emailBrandName()
+      const locale = resolveLocaleFromHeaders(request?.headers) ?? normalizeLocale(user.locale) ?? 'en'
       await sendEmail({
+        fromName: brandName,
         to: user.email,
-        subject: 'Confirm your email to start using FeedLog',
-        html: renderVerificationEmail({ url, name: user.name }),
+        subject: verificationSubject(brandName, locale),
+        html: renderVerificationEmail({ url, name: user.name, brandName, locale }),
       })
     },
   }
@@ -111,6 +121,8 @@ async function loadOrgList(userId: string, confineToOrgId?: string | null) {
       name: orgTable.name,
       logo: orgTable.logo,
       role: member.role,
+      suspendedAt: member.suspendedAt,
+      suspendedReason: member.suspendedReason,
     })
     .from(member)
     .innerJoin(orgTable, eq(member.organizationId, orgTable.id))
@@ -119,7 +131,11 @@ async function loadOrgList(userId: string, confineToOrgId?: string | null) {
         ? and(eq(member.userId, userId), eq(member.organizationId, confineToOrgId))
         : eq(member.userId, userId),
     )
-  return rows
+  return rows.map(({ suspendedAt, suspendedReason, ...row }) => ({
+    ...row,
+    suspended: suspendedAt !== null,
+    suspendedReason: suspendedAt !== null ? suspendedReason : null,
+  }))
 }
 
 // Bootstrap hook: any email listed in SYSTEM_ADMIN_EMAILS is auto-enrolled
@@ -179,14 +195,21 @@ export function buildAuthConfig(overrides: AuthConfigOverrides = {}): BetterAuth
   type SendInvite = NonNullable<NonNullable<Parameters<typeof organization>[0]>['sendInvitationEmail']>
   // Default invite email: `${BETTER_AUTH_URL}/invite?id=...`. No-op when Resend isn't
   // configured; the Members page "copy invitation link" button is the manual fallback.
-  const layerDefaultSendInvite: SendInvite = async (data) => {
+  const layerDefaultSendInvite: SendInvite = async (data, request) => {
     if (!hasEmailProvider) return
     const baseUrl = env.BETTER_AUTH_URL || 'http://localhost:3000'
     const url = `${baseUrl}/invite?id=${data.id}`
+    const brandName = await emailBrandName()
+    let locale = resolveLocaleFromHeaders(request?.headers)
+    if (!locale) {
+      const [orgRow] = await db.select({ metadata: orgTable.metadata }).from(orgTable).where(eq(orgTable.id, data.organization.id)).limit(1)
+      locale = resolveMultilingual(orgRow?.metadata).defaultLocale
+    }
     await sendEmail({
+      fromName: brandName,
       to: data.email,
-      subject: `You're invited to join ${data.organization.name} on FeedLog`,
-      html: renderInvitationEmail({ url, orgName: data.organization.name }),
+      subject: invitationSubject(data.organization.name, brandName, locale),
+      html: renderInvitationEmail({ url, orgName: data.organization.name, brandName, locale }),
     })
   }
   const rawSendInvite: SendInvite = overrides.organizationExtras?.sendInvitationEmail ?? layerDefaultSendInvite
@@ -204,6 +227,18 @@ export function buildAuthConfig(overrides: AuthConfigOverrides = {}): BetterAuth
     creatorRole: 'owner' as const,
     invitationExpiresIn: 7 * 24 * 60 * 60,
     ...overrides.organizationExtras,
+    schema: {
+      ...overrides.organizationExtras?.schema,
+      member: {
+        ...overrides.organizationExtras?.schema?.member,
+        // Listed so listMembers returns it; only server code changes it.
+        additionalFields: {
+          ...overrides.organizationExtras?.schema?.member?.additionalFields,
+          suspendedAt: { type: 'date', required: false, input: false },
+          suspendedReason: { type: 'string', required: false, input: false },
+        },
+      },
+    },
     // After the spread so our best-effort wrapper wins over an override's own
     // sender (it already delegates to that override via rawSendInvite).
     sendInvitationEmail,
@@ -211,9 +246,22 @@ export function buildAuthConfig(overrides: AuthConfigOverrides = {}): BetterAuth
       ...overrides.organizationExtras?.organizationHooks,
       afterRemoveMember: async (data) => {
         await cleanupMemberMcpAccess(data.member.id, data.user.id)
+        try {
+          const [{ withHelpPool }, { releaseMemberInboxAssignments }] = await Promise.all([
+            import('../lib/help-search/runtime'),
+            import('../lib/inbox/service'),
+          ])
+          await withHelpPool(undefined, pool => releaseMemberInboxAssignments(pool, data.organization.id, data.user.id))
+        } catch (error) {
+          logger.warn(`Failed to release inbox assignments for removed member ${data.user.id}: ${(error as Error)?.message ?? error}`)
+        }
         await overrides.organizationExtras?.organizationHooks?.afterRemoveMember?.(data)
       },
       afterDeleteOrganization: async (data, context) => {
+        const [{ withHelpPool }, { removeWebSourceOrganization }] = await Promise.all([
+          import('../lib/help-search/runtime'), import('../services/web-source'),
+        ])
+        await withHelpPool(undefined, pool => removeWebSourceOrganization(pool, data.organization.id))
         await cleanupOrganizationMcpAccess(data.organization.id, data.user.id)
         await overrides.organizationExtras?.organizationHooks?.afterDeleteOrganization?.(data, context)
       },

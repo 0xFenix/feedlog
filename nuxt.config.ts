@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, resolve } from 'node:path'
 import { HELP_COLLECTION_ICONS } from './shared/constants/help'
+import { DEFAULT_ROUTE_LOCALE, SUPPORTED_LOCALES } from './shared/constants/locales'
 
 const resolver = createResolver(import.meta.url)
 const require = createRequire(import.meta.url)
@@ -119,18 +120,17 @@ export default defineNuxtConfig({
   },
   i18n: {
     strategy: 'prefix_except_default',
-    defaultLocale: 'vi',
+    defaultLocale: DEFAULT_ROUTE_LOCALE,
     vueI18n: 'i18n.config.ts',
-    detectBrowserLanguage: {
-      useCookie: true,
-      cookieKey: 'feedlog_locale',
-      redirectOn: 'root',
-    },
-    locales: [
-      { code: 'vi', language: 'vi-VN', name: 'Tiếng Việt', file: 'vi.json' },
-      { code: 'en', language: 'en-US', name: 'English', file: 'en.json' },
-      { code: 'zh', language: 'zh-CN', name: '中文', file: 'zh.json' },
-    ],
+    // Org-aware root/portal locale redirection is handled by server/middleware/portal-locale.ts
+    // so disabled org locales never bounce into a `/` <-> `/<locale>` 302 loop.
+    detectBrowserLanguage: false,
+    locales: SUPPORTED_LOCALES.map(loc => ({
+      code: loc.code,
+      language: loc.language,
+      name: loc.name,
+      file: `${loc.code}.json`,
+    })),
   },
   hub: {
     blob: true,
@@ -182,6 +182,24 @@ export default defineNuxtConfig({
       },
       // Collection icons come from stored values and are assembled at runtime.
       icons: HELP_COLLECTION_ICONS.map(icon => `lucide:${icon}`),
+    },
+  },
+
+  // The server runs without --enable-source-maps and nothing else reads these
+  // maps, yet generating them pushes the Docker build past its 2 GiB heap limit.
+  $production: {
+    sourcemap: { server: false },
+  },
+
+  hooks: {
+    // Vite 8's manifest makes the renderer prefetch every lazy chunk, which adds
+    // about 200 KB to the widget frame and delays its first paint. Lazy chunks
+    // still load on demand.
+    'build:manifest'(manifest) {
+      for (const entry of Object.values(manifest)) {
+        entry.prefetch = false
+        entry.dynamicImports = []
+      }
     },
   },
 

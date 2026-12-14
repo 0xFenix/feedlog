@@ -1,3 +1,5 @@
+import { getLocaleMeta, normalizeLocale } from '#layers/feedlog/shared/constants/locales'
+
 export function useTimeAgo() {
   const { t } = useI18n()
   return (dateStr: string | Date): string => {
@@ -17,10 +19,12 @@ export function useTimeAgo() {
 
 export function useFormatDate() {
   const { locale } = useI18n()
-  return (dateStr: string | Date): string =>
-    new Date(dateStr).toLocaleDateString(locale.value === 'zh' ? 'zh-CN' : locale.value === 'vi' ? 'vi-VN' : 'en-US', {
+  return (dateStr: string | Date): string => {
+    const tag = getLocaleMeta(normalizeLocale(locale.value) ?? 'en').language
+    return new Date(dateStr).toLocaleDateString(tag, {
       month: 'short',
       day: 'numeric',
       year: 'numeric',
     })
+  }
 }

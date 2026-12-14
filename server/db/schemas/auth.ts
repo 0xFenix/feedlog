@@ -1,5 +1,5 @@
 import { relations, sql } from "drizzle-orm";
-import { pgTable, text, timestamp, boolean, index, uniqueIndex } from "drizzle-orm/pg-core";
+import { pgTable, text, varchar, timestamp, boolean, index, uniqueIndex } from "drizzle-orm/pg-core";
 
 export const user = pgTable("user", {
   id: text("id").primaryKey(),
@@ -20,6 +20,7 @@ export const user = pgTable("user", {
   banned: boolean("banned").default(false),
   banReason: text("ban_reason"),
   banExpires: timestamp("ban_expires"),
+  locale: varchar({ length: 16 }),
 });
 
 export const session = pgTable(
@@ -123,6 +124,12 @@ export const member = pgTable(
       .references(() => user.id, { onDelete: "cascade" }),
     role: text("role").notNull(),
     createdAt: timestamp("created_at").defaultNow().notNull(),
+    // Set while the member is suspended: the row (role, history) stays but
+    // access is lost until activated. suspendedReason records who suspended
+    // them: 'manual' for an owner or manager; a deployment that suspends on its
+    // own (e.g. over a seat limit) uses its own value and only lifts those.
+    suspendedAt: timestamp("suspended_at"),
+    suspendedReason: text("suspended_reason"),
   },
   (table) => [
     index("member_userId_idx").on(table.userId),

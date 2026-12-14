@@ -3,11 +3,12 @@ import { Pool, type PoolClient } from 'pg'
 import { Memory } from '@mastra/memory'
 import { MastraCompositeStore } from '@mastra/core/storage'
 import { BoundedMemoryPG } from './memory-store'
-import { createError, type H3Event } from 'h3'
+import { createError, getHeader, type H3Event } from 'h3'
 import type { Content, PageContext } from '../../../shared/agent/content'
+import { normalizeLanguageCode } from '../../../shared/constants/locales'
 import { stripMarkdown } from '../../../shared/utils/markdown'
 import { CONVERSATION_RETENTION_DEFAULT_DAYS } from '../../../shared/constants/conversation'
-import { HANDOFF_NOTICES, handoffNotice } from '../../../shared/inbox/state'
+import { HANDOFF_NOTICES, handoffNotice, isSystemHandoffReason } from '../../../shared/inbox/state'
 
 function initialize(connectionString: string, worker = false) {
   const options = { connectionString, connectionTimeoutMillis: 10000, statement_timeout: 20000 }
@@ -51,17 +52,19 @@ export async function withAgentRuntime<T>(event: H3Event, action: () => Promise<
   }
 }
 
-export function agentError(statusCode: number, code: string, message: string): never {
-  throw createError({ statusCode, message, data: { code } })
+export function agentError(statusCode: number, code: string, message: string, extra?: Record<string, unknown>): never {
+  throw createError({ statusCode, message, data: { code, ...extra } })
 }
 export async function widgetActor(event: H3Event) {
   const { session, orgId } = await requireAuthInOrg(event)
   const { pool } = agentRuntime(event)
   const { rows: [settings] } = await pool.query('SELECT enabled,conversation_retention_days FROM organization_widget WHERE org_id=$1', [orgId])
   if (settings?.enabled === false) agentError(403, 'widget_disabled', 'Widget is not enabled')
-  return { session, orgId, customerId: session.user.id, requestOrigin: getRequestURL(event).origin, retentionDays: settings?.conversation_retention_days ?? CONVERSATION_RETENTION_DEFAULT_DAYS }
+  const acceptLang = getHeader(event, 'accept-language')?.split(',')[0]?.split(';')[0]
+  const customerLocale = normalizeLanguageCode(getHeader(event, 'x-feedlog-locale') ?? acceptLang) ?? undefined
+  return { session, orgId, customerId: session.user.id, requestOrigin: getRequestURL(event).origin, customerLocale, retentionDays: settings?.conversation_retention_days ?? CONVERSATION_RETENTION_DEFAULT_DAYS }
 }
-export type Actor = Awaited<ReturnType<typeof widgetActor>>
+export type Actor = Omit<Awaited<ReturnType<typeof widgetActor>>, 'customerLocale'> & { customerLocale?: string }
 
 export async function transaction<T>(runtime: Pick<AgentRuntime, 'pool'> & Partial<Pick<AgentRuntime, 'publishInboxEvent'>>, fn: (client: PoolClient) => Promise<T>, repeatableRead = false): Promise<T> {
   const client = await runtime.pool.connect()
@@ -83,22 +86,34 @@ export async function lockConversation(client: PoolClient, id: string, actor: Ac
   if (!row) agentError(404, 'conversation_not_found', 'Conversation not found')
   return row
 }
-export async function appendItem(client: PoolClient, input: { id: string; conversationId: string; author: 'customer' | 'agent' | 'staff' | 'system'; userId?: string; content: Content; context?: PageContext | null; runId?: string; requestHash?: string }) {
+export async function appendItem(client: PoolClient, input: {
+  id: string
+  conversationId: string
+  author: 'customer' | 'agent' | 'staff' | 'internal_note' | 'system'
+  userId?: string
+  content: Content
+  context?: PageContext | null
+  runId?: string
+  requestHash?: string
+}) {
   const preview = stripMarkdown(input.content.parts.map(part => part.type === 'text' ? part.text : 'title' in part ? part.title : '').join(' ')).slice(0, 200) || 'Image'
-  const internal = input.author === 'system'
+  const internal = input.author === 'system' || input.author === 'internal_note'
+  const bumpStaffActivity = input.author !== 'system'
   const { rows: [row] } = await client.query(`UPDATE conversation SET last_seq=last_seq+1,
     last_message_at=CASE WHEN $4 THEN last_message_at ELSE clock_timestamp() END,
+    staff_activity_at=CASE WHEN $5 THEN clock_timestamp() ELSE staff_activity_at END,
     preview_text=CASE WHEN $4 THEN preview_text ELSE $3::text END,
     title=CASE WHEN $4 THEN title ELSE coalesce(title,$3::text) END,
-    unread=CASE WHEN $2 THEN true ELSE unread END WHERE id=$1 RETURNING last_seq`, [input.conversationId, input.author === 'agent' || input.author === 'staff', preview, internal])
+    unread=CASE WHEN $2 THEN true ELSE unread END WHERE id=$1 RETURNING last_seq`, [input.conversationId, input.author === 'agent' || input.author === 'staff', preview, internal, bumpStaffActivity])
   const { rows: [item] } = await client.query(`INSERT INTO conversation_item (id,conversation_id,seq,author_type,author_user_id,content,context,agent_run_id,request_hash,created_at)
     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,clock_timestamp()) RETURNING *`, [input.id, input.conversationId, row.last_seq, input.author, input.userId ?? null, JSON.stringify(input.content), input.context ? JSON.stringify(input.context) : null, input.runId ?? null, input.requestHash ?? null])
   return item
 }
 export function publicItem(item: Record<string, unknown>) {
+  if (item.author_type === 'internal_note') return null
   if (item.author_type === 'system') {
     const part = (item.content as Content).parts.find(part => part.type === 'system_event')
-    if (!part || part.type !== 'system_event' || part.kind !== 'handoff' || part.reason === 'ai_error') return null
+    if (!part || part.type !== 'system_event' || part.kind !== 'handoff' || isSystemHandoffReason(part.reason)) return null
     const noticeKind = handoffNotice(part.reason, part.rule?.id)
     const text = part.customerNotice ?? HANDOFF_NOTICES[noticeKind]
     return { id: item.id, seq: Number(item.seq), authorType: 'system' as const, notice: 'handoff' as const, handoffNotice: noticeKind, ...(part.customerNotice ? { customerNotice: part.customerNotice } : {}), content: { parts: [{ type: 'text' as const, text }] }, context: null, agentRunId: null, createdAt: item.created_at }

@@ -5,12 +5,14 @@ import type { ChatInput, Content } from '../../../shared/agent/content'
 import { eventItem, recoverLocked, completeTakeoverLocked, type ConversationRow } from '../inbox/service'
 import type { RunTokenUsage } from '../../../shared/agent/usage'
 import { handling, type InboxStatus } from '../../../shared/inbox/state'
+import { normalizeLanguageCode } from '../../../shared/constants/locales'
 import { agentError, appendItem, lockConversation, transaction, type AgentRuntime, type Actor } from './runtime'
 
 export async function startRun(runtime: AgentRuntime, id: string, actor: Actor, input: ChatInput, firstAnswerDeadline = Date.now() + 120_000) {
   return transaction(runtime, async client => {
     // Serializes concurrent first sends before there is a row to lock.
     await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [id])
+    const initialLocale: string | null = normalizeLanguageCode(actor.customerLocale) ?? null
     if (input.action === 'send') {
       await client.query('INSERT INTO conversation (id,org_id,user_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING', [id, actor.orgId, actor.customerId])
     }
@@ -35,27 +37,58 @@ export async function startRun(runtime: AgentRuntime, id: string, actor: Actor, 
     }
     if (input.action === 'retry' && conversation.status !== 'ai_handling') agentError(409, 'retry_not_allowed', 'AI retries are unavailable after handoff or closure')
     if (input.action === 'send' && conversation.status === 'closed') {
-      await client.query("UPDATE conversation SET status='ai_handling',priority=0,state_due_at=NULL WHERE id=$1", [id])
+      await client.query("UPDATE conversation SET status='ai_handling',priority=0,state_due_at=NULL,assignee_user_id=NULL,waiting_since=NULL WHERE id=$1", [id])
       await eventItem(client, id, { kind: 'reopened', reason: 'customer_message', fromStatus: 'closed', toStatus: 'ai_handling' })
       conversation.status = 'ai_handling'
+      conversation.assignee_user_id = null
     }
     const { rowCount: busy } = await client.query("SELECT id FROM agent_run WHERE conversation_id=$1 AND status='running'", [id])
     if (busy) agentError(409, 'conversation_busy', 'A reply is already in progress')
     let item = existing
     if (input.action === 'retry') {
-      const { rows: [last] } = await client.query('SELECT id,author_type FROM conversation_item WHERE conversation_id=$1 ORDER BY seq DESC LIMIT 1', [id])
+      const { rows: [last] } = await client.query("SELECT id,author_type FROM conversation_item WHERE conversation_id=$1 AND author_type <> 'internal_note' ORDER BY seq DESC LIMIT 1", [id])
       const { rowCount: completed } = await client.query("SELECT id FROM agent_run WHERE trigger_item_id=$1 AND status='completed'", [triggerId])
       if (!item || last?.id !== item.id || last.author_type !== 'customer' || completed) agentError(409, 'retry_not_allowed', 'Only the latest unanswered message can be retried')
     } else {
       const { rowCount: conflict } = await client.query('SELECT id FROM conversation_item WHERE id=$1', [triggerId])
       if (conflict) agentError(409, 'idempotency_conflict', 'Message already exists; retry its execution instead')
       item = await appendItem(client, { id: triggerId, conversationId: id, author: 'customer', userId: actor.customerId, content: input.message.content, context: input.message.context })
+      if (initialLocale) {
+        await client.query('UPDATE "user" SET locale=$2 WHERE id=$1 AND locale IS NULL', [actor.customerId, initialLocale])
+      }
     }
     if (conversation.status !== 'ai_handling') {
       if (conversation.status !== 'open') {
         await eventItem(client, id, { kind: 'customer_resumed', reason: 'customer_message', fromStatus: conversation.status, toStatus: 'open' })
       }
-      const { rows: [current] } = await client.query("UPDATE conversation SET status='open',state_due_at=NULL WHERE id=$1 RETURNING *", [id])
+      let nextAssignee: string | null = conversation.assignee_user_id ?? null
+      if (nextAssignee) {
+        const { rows: [activeMember] } = await client.query(
+          `SELECT m.user_id FROM member m WHERE m.organization_id=$1 AND m.user_id=$2
+            AND m.suspended_at IS NULL AND string_to_array(m.role,',') && ARRAY['owner','manager','contributor']`,
+          [actor.orgId, nextAssignee],
+        )
+        if (!activeMember) {
+          const { rows: [prevUser] } = await client.query('SELECT name FROM "user" WHERE id=$1', [nextAssignee])
+          const { rows: [memberRow] } = await client.query<{ suspended_at: Date | null }>(
+            'SELECT suspended_at FROM member WHERE organization_id=$1 AND user_id=$2 LIMIT 1',
+            [actor.orgId, nextAssignee],
+          )
+          await eventItem(client, id, {
+            kind: 'unassigned',
+            reason: memberRow?.suspended_at ? 'member_suspended' : 'member_removed',
+            fromStatus: 'open',
+            toStatus: 'open',
+            fromAssigneeId: nextAssignee,
+            fromAssigneeName: prevUser?.name ?? null,
+          })
+          nextAssignee = null
+        }
+      }
+      const { rows: [current] } = await client.query(
+        "UPDATE conversation SET status='open',state_due_at=NULL,assignee_user_id=$2,waiting_since=coalesce(waiting_since,clock_timestamp()),staff_activity_at=clock_timestamp() WHERE id=$1 RETURNING *",
+        [id, nextAssignee],
+      )
       await syncConversationTask(client, id)
       return { run: null, item, duplicate: false, conversation: current, mode: 'human' as const }
     }
